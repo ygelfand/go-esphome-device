@@ -27,7 +27,19 @@ type Action struct {
 	// Answers says the action has something to say. Home Assistant refuses return_response on one that
 	// does not, and refuses to wait for one that says it only ever answers.
 	Answers bool
+
+	Response Response
 }
+
+type Response int
+
+const (
+	ResponseFromAnswers Response = iota
+	ResponseNone
+	ResponseStatus
+	ResponseOptional
+	ResponseOnly
+)
 
 // ArgType is what an argument carries. Home Assistant checks a call against these before it arrives.
 type ArgType int
@@ -121,18 +133,30 @@ func (a *Action) describe() proto.Message {
 		})
 	}
 
-	answers := api.SupportsResponseType_SUPPORTS_RESPONSE_NONE
-	if a.Answers {
-		answers = api.SupportsResponseType_SUPPORTS_RESPONSE_OPTIONAL
-	}
-
 	return &api.ListEntitiesServicesResponse{
 		Name:             a.Name,
 		Description:      a.Description,
 		Key:              a.key(),
 		Args:             args,
-		SupportsResponse: answers,
+		SupportsResponse: a.supports(),
 	}
+}
+
+func (a *Action) supports() api.SupportsResponseType {
+	switch a.Response {
+	case ResponseNone:
+		return api.SupportsResponseType_SUPPORTS_RESPONSE_NONE
+	case ResponseStatus:
+		return api.SupportsResponseType_SUPPORTS_RESPONSE_STATUS
+	case ResponseOptional:
+		return api.SupportsResponseType_SUPPORTS_RESPONSE_OPTIONAL
+	case ResponseOnly:
+		return api.SupportsResponseType_SUPPORTS_RESPONSE_ONLY
+	}
+	if a.Answers {
+		return api.SupportsResponseType_SUPPORTS_RESPONSE_OPTIONAL
+	}
+	return api.SupportsResponseType_SUPPORTS_RESPONSE_NONE
 }
 
 func wireType(t ArgType) api.ServiceArgType {

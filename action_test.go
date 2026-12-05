@@ -8,6 +8,70 @@ import (
 	"github.com/ygelfand/go-esphome-device/api"
 )
 
+func TestTheResponseKindReachesTheListing(t *testing.T) {
+	for _, tc := range []struct {
+		action Action
+		want   api.SupportsResponseType
+	}{
+		{Action{}, api.SupportsResponseType_SUPPORTS_RESPONSE_NONE},
+		{Action{Answers: true}, api.SupportsResponseType_SUPPORTS_RESPONSE_OPTIONAL},
+		{Action{Response: ResponseNone, Answers: true}, api.SupportsResponseType_SUPPORTS_RESPONSE_NONE},
+		{Action{Response: ResponseStatus}, api.SupportsResponseType_SUPPORTS_RESPONSE_STATUS},
+		{Action{Response: ResponseOptional}, api.SupportsResponseType_SUPPORTS_RESPONSE_OPTIONAL},
+		{Action{Response: ResponseOnly}, api.SupportsResponseType_SUPPORTS_RESPONSE_ONLY},
+	} {
+		if got := tc.action.supports(); got != tc.want {
+			t.Errorf("%+v: supports_response = %v, want %v", tc.action, got, tc.want)
+		}
+	}
+}
+
+func TestAStatusActionReportsItsFailure(t *testing.T) {
+	action := &Action{
+		Name:     "open_app",
+		Args:     []Arg{{Name: "app", Type: ArgString}},
+		Response: ResponseStatus,
+		Run:      func(c Call) (any, error) { return nil, errors.New("no app " + c.String("app")) },
+	}
+
+	ents := NewEntities()
+	if err := ents.AddActions(action); err != nil {
+		t.Fatal(err)
+	}
+
+	_, peer := startServer(t, ents)
+	peer.hello()
+
+	peer.send(&api.ListEntitiesRequest{})
+	listed, ok := peer.recv().(*api.ListEntitiesServicesResponse)
+	if !ok {
+		t.Fatal("expected the action in the listing")
+	}
+	if listed.GetSupportsResponse() != api.SupportsResponseType_SUPPORTS_RESPONSE_STATUS {
+		t.Errorf("supports_response = %v, want status", listed.GetSupportsResponse())
+	}
+	if _, done := peer.recv().(*api.ListEntitiesDoneResponse); !done {
+		t.Fatal("expected listing to end")
+	}
+
+	peer.send(&api.ExecuteServiceRequest{
+		Key:    listed.GetKey(),
+		CallId: 3,
+		Args:   []*api.ExecuteServiceArgument{{String_: "nope"}},
+	})
+
+	reply, ok := peer.recv().(*api.ExecuteServiceResponse)
+	if !ok {
+		t.Fatal("expected a status reply")
+	}
+	if reply.GetCallId() != 3 || reply.GetSuccess() || reply.GetErrorMessage() != "no app nope" {
+		t.Fatalf(
+			"call_id = %d, success = %v, error = %q",
+			reply.GetCallId(), reply.GetSuccess(), reply.GetErrorMessage(),
+		)
+	}
+}
+
 func TestActionAnswersWithJSON(t *testing.T) {
 	action := &Action{
 		Name:    "turn_audio",
