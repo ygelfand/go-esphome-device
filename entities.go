@@ -180,9 +180,15 @@ func (e *Entities) Handle(ctx context.Context, c *Conn, msg proto.Message) error
 		if !ok {
 			return nil
 		}
-		if reply := action.call(m); reply != nil {
-			return c.Send(reply)
-		}
+		go func() {
+			reply := action.call(m)
+			if reply == nil {
+				return
+			}
+			if err := c.Send(reply); err != nil {
+				c.log.Debug("sending an action reply failed", "action", action.Name, "err", err)
+			}
+		}()
 		return nil
 
 	case *api.SubscribeStatesRequest:

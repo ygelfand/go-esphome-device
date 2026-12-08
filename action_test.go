@@ -202,6 +202,37 @@ func TestActionErrorReachesTheCaller(t *testing.T) {
 	}
 }
 
+func TestASlowActionDoesNotHoldUpTheConnection(t *testing.T) {
+	release := make(chan struct{})
+	action := &Action{
+		Name:    "speaker_scan",
+		Answers: true,
+		Run: func(Call) (any, error) {
+			<-release
+			return map[string]int{"found": 2}, nil
+		},
+	}
+
+	ents := NewEntities()
+	if err := ents.AddActions(action); err != nil {
+		t.Fatal(err)
+	}
+
+	_, peer := startServer(t, ents)
+	peer.hello()
+	peer.send(&api.ExecuteServiceRequest{Key: action.key(), CallId: 4, ReturnResponse: true})
+	peer.send(&api.PingRequest{})
+
+	if _, ok := peer.recv().(*api.PingResponse); !ok {
+		t.Fatal("a ping waited for the action")
+	}
+	close(release)
+	reply, ok := peer.recv().(*api.ExecuteServiceResponse)
+	if !ok || reply.GetCallId() != 4 || !reply.GetSuccess() {
+		t.Fatalf("the action answered %+v", reply)
+	}
+}
+
 func TestDuplicateActionNameRegistersNothing(t *testing.T) {
 	ents := NewEntities()
 	run := func(Call) (any, error) { return nil, nil }
