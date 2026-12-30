@@ -1,9 +1,11 @@
 package esphomedevice
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -144,11 +146,24 @@ type VoiceSatellite struct {
 	// goroutine — adopt on the next request instead of blocking this one.
 	OnExternalWakeWords func([]ExternalWakeWord) []WakeWord
 
+	// PingTimeout is how long the subscribed client has to answer a ping when another client asks
+	// to subscribe. Zero means DefaultPingTimeout.
+	PingTimeout time.Duration
+
 	mu            sync.Mutex
 	conn          *Conn
 	apiAudio      bool
 	wakeWordAudio bool
 	turnOpen      bool
+	waiting       *voiceClaim
+}
+
+const DefaultPingTimeout = 5 * time.Second
+
+// voiceClaim is a subscription waiting to hear whether the connection holding voice still answers.
+type voiceClaim struct {
+	conn  *Conn
+	flags uint32
 }
 
 // Subscribed reports whether Home Assistant is listening for voice turns.
@@ -278,44 +293,78 @@ func (v *VoiceSatellite) AnnounceFinished(success bool) error {
 	return conn.Send(&api.VoiceAssistantAnnounceFinished{Success: success})
 }
 
-func (v *VoiceSatellite) ConnClosed(c *Conn) {
+func (v *VoiceSatellite) ConnClosed(c *Conn) { v.release(c) }
+
+func (v *VoiceSatellite) subscribe(c *Conn, flags uint32) {
 	v.mu.Lock()
+	if holder := v.conn; holder != nil && holder != c {
+		asked := v.waiting != nil
+		v.waiting = &voiceClaim{conn: c, flags: flags}
+		v.mu.Unlock()
+		if !asked {
+			holder.probe(cmp.Or(v.PingTimeout, DefaultPingTimeout), func() { v.refuse(holder) })
+		}
+		return
+	}
+	was := v.conn != nil
+	v.hold(c, flags)
+	notify := v.OnSubscribed
+	v.mu.Unlock()
+	if !was && notify != nil {
+		notify(true)
+	}
+}
+
+func (v *VoiceSatellite) release(c *Conn) {
+	v.mu.Lock()
+	if v.waiting != nil && v.waiting.conn == c {
+		v.waiting = nil
+	}
 	if v.conn != c {
 		v.mu.Unlock()
 		return
 	}
 	v.conn = nil
 	v.turnOpen = false
+	next := v.waiting
+	v.waiting = nil
+	if next != nil {
+		v.hold(next.conn, next.flags)
+	}
 	notify := v.OnSubscribed
 	v.mu.Unlock()
-	if notify != nil {
-		notify(false)
+	if notify == nil {
+		return
 	}
+	notify(false)
+	if next != nil {
+		notify(true)
+	}
+}
+
+func (v *VoiceSatellite) hold(c *Conn, flags uint32) {
+	v.conn = c
+	v.apiAudio = flags&subscribeAPIAudio != 0
+	v.wakeWordAudio = flags&subscribeWakeWordAudio != 0
+}
+
+func (v *VoiceSatellite) refuse(holder *Conn) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.conn != holder || v.waiting == nil {
+		return
+	}
+	v.waiting.conn.log.Warn("another client already holds the voice assistant")
+	v.waiting = nil
 }
 
 func (v *VoiceSatellite) Handle(ctx context.Context, c *Conn, msg proto.Message) error {
 	switch m := msg.(type) {
 	case *api.SubscribeVoiceAssistantRequest:
-		v.mu.Lock()
-		was := v.conn != nil
-		switch {
-		case m.GetSubscribe() && v.conn != nil && v.conn != c:
-			v.mu.Unlock()
-			c.log.Warn("another client already holds the voice assistant")
-			return nil
-		case m.GetSubscribe():
-			v.conn = c
-			v.apiAudio = m.GetFlags()&subscribeAPIAudio != 0
-			v.wakeWordAudio = m.GetFlags()&subscribeWakeWordAudio != 0
-		case v.conn == c:
-			v.conn = nil
-			v.turnOpen = false
-		}
-		now, notify := v.conn != nil, v.OnSubscribed
-		v.mu.Unlock()
-
-		if now != was && notify != nil {
-			notify(now)
+		if m.GetSubscribe() {
+			v.subscribe(c, m.GetFlags())
+		} else {
+			v.release(c)
 		}
 		return nil
 

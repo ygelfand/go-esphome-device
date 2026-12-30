@@ -343,12 +343,87 @@ func TestTheFirstSubscriberKeepsTheVoiceAssistant(t *testing.T) {
 	second.send(&api.SubscribeVoiceAssistantRequest{Subscribe: true})
 	second.send(&api.PingRequest{})
 	second.recv()
+	if _, ok := first.recv().(*api.PingRequest); !ok {
+		t.Fatal("the subscriber was not pinged")
+	}
 
 	if err := v.StartTurn("hey jarvis", nil); err != nil {
 		t.Fatalf("start turn: %v", err)
 	}
 	if _, ok := first.recv().(*api.VoiceAssistantRequest); !ok {
 		t.Error("the turn did not go to the first subscriber")
+	}
+}
+
+func contend(t *testing.T) (first, second *testPeer, got chan bool) {
+	t.Helper()
+	v := &VoiceSatellite{PingTimeout: 100 * time.Millisecond}
+	got = make(chan bool, 4)
+	v.OnSubscribed = func(subscribed bool) { got <- subscribed }
+	first = subscribedSatellite(t, v)
+	<-got
+	second = first.another()
+	second.hello()
+	second.send(&api.SubscribeVoiceAssistantRequest{Subscribe: true})
+	if _, ok := first.recv().(*api.PingRequest); !ok {
+		t.Fatal("the subscriber was not pinged")
+	}
+	return first, second, got
+}
+
+func TestASilentSubscriberLosesTheVoiceAssistant(t *testing.T) {
+	_, _, got := contend(t)
+	for _, want := range []bool{false, true} {
+		select {
+		case subscribed := <-got:
+			if subscribed != want {
+				t.Fatalf("reported %v, want %v", subscribed, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("never reported %v", want)
+		}
+	}
+}
+
+func TestASubscriberThatAnswersKeepsTheVoiceAssistant(t *testing.T) {
+	first, second, got := contend(t)
+	first.send(&api.PingResponse{})
+	select {
+	case subscribed := <-got:
+		t.Fatalf("reported %v while the first subscriber was alive", subscribed)
+	case <-time.After(300 * time.Millisecond):
+	}
+	first.send(&api.PingRequest{})
+	first.recv()
+
+	_ = first.conn.Close()
+	if <-got {
+		t.Fatal("closing the subscriber reported a subscribe")
+	}
+	second.send(&api.PingRequest{})
+	second.recv()
+	select {
+	case <-got:
+		t.Error("a refused subscription was remembered")
+	default:
+	}
+}
+
+func TestAWaitingClientThatLeavesIsForgotten(t *testing.T) {
+	_, second, got := contend(t)
+	second.send(&api.SubscribeVoiceAssistantRequest{Subscribe: false})
+	select {
+	case subscribed := <-got:
+		if subscribed {
+			t.Fatal("a client that left was given the voice assistant")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the silent subscriber was never closed")
+	}
+	select {
+	case <-got:
+		t.Error("a client that left was given the voice assistant")
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 

@@ -56,6 +56,7 @@ type Conn struct {
 	helloCompleted bool
 	handling       bool
 	leaving        bool
+	heard          uint64
 }
 
 // hooks are the server's callbacks, handed down so a connection can reach them without holding the
@@ -172,6 +173,30 @@ func (c *Conn) leave() {
 	_ = c.Close()
 }
 
+// probe pings the client, closes the connection if nothing arrives within wait, and calls alive if
+// something does.
+func (c *Conn) probe(wait time.Duration, alive func()) {
+	c.mu.Lock()
+	before := c.heard
+	c.mu.Unlock()
+	time.AfterFunc(wait, func() {
+		c.mu.Lock()
+		silent := c.heard == before
+		c.mu.Unlock()
+		if silent {
+			c.log.Warn("closing a connection that did not answer a ping")
+			_ = c.Close()
+			return
+		}
+		alive()
+	})
+	go func() {
+		if err := c.Send(&api.PingRequest{}); err != nil {
+			_ = c.Close()
+		}
+	}()
+}
+
 func (c *Conn) serve(ctx context.Context) error {
 	if err := c.transport.Handshake(); err != nil {
 		return err
@@ -201,6 +226,7 @@ func (c *Conn) serve(ctx context.Context) error {
 		}
 
 		c.mu.Lock()
+		c.heard++
 		c.handling = true
 		c.mu.Unlock()
 
